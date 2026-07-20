@@ -1,0 +1,28 @@
+# IDE
+.idea/
+
+# 环境变量 (含 API Key)
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+
+# 临时文件
+*.tmp*
+
+# 记忆数据库
+*.db
+*.db-*
+
+# 交互日志
+logs/
+
+# 会话存档
+sessions/
+
+# pytest
+.pytest_cache/
