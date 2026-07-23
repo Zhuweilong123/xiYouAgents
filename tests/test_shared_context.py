@@ -66,9 +66,8 @@ class TestSharedContext:
         async def writer(key, val):
             await ctx.write(key, val, agent=f"writer_{key}")
 
-        async with asyncio.TaskGroup() as tg:
-            for i in range(20):
-                tg.create_task(writer(f"k{i}", f"v{i}"))
+        tasks = [asyncio.create_task(writer(f"k{i}", f"v{i}")) for i in range(20)]
+        await asyncio.gather(*tasks)
 
         snap = await ctx.snapshot()
         assert len(snap) == 20
