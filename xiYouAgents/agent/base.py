@@ -13,7 +13,7 @@ run() 是循环驱动，持续 step 直到任务完成或达到最大步数。
 
 import logging
 from abc import ABC, abstractmethod
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from ..types import (
     Message, Task, Observation, AgentState, Role, TaskStatus,
