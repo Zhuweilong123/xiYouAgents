@@ -19,6 +19,9 @@ dev = [
 ]
 all = ["xiYouAgents[mcp,dev]"]
 
+[tool.setuptools.packages.find]
+include = ["xiYouAgents*", "apps*", "memory_system*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
