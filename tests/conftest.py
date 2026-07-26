@@ -6,7 +6,7 @@ from xiYouAgents.types import Task, Message, Observation, Role
 from xiYouAgents.model import (
     StubModelProvider, EchoModelProvider, ModelResponse,
 )
-from xiYouAgents.tool import ToolRegistry, CalculatorTool, MockSearchTool
+from xiYouAgents.tool import ToolRegistry, CalculatorTool, WebSearchTool
 from xiYouAgents.bus import AgentBus
 from xiYouAgents.context import SharedContext
 from xiYouAgents.agent import SimpleAgent
@@ -34,7 +34,7 @@ def tool_registry():
     """带内置工具的 ToolRegistry."""
     reg = ToolRegistry()
     reg.register(CalculatorTool())
-    reg.register(MockSearchTool())
+    reg.register(WebSearchTool())
     return reg
 
 

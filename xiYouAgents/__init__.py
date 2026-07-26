@@ -53,6 +53,7 @@ def __getattr__(name: str):
         "BaseTool": "tool.base",
         "ToolRegistry": "tool.registry",
         "CalculatorTool": "tool.builtins",
+        "WebSearchTool": "tool.builtins",
         "MockSearchTool": "tool.builtins",
         "MCPToolWrapper": "tool.mcp_adapter",
         "discover_mcp_tools": "tool.mcp_adapter",
@@ -89,7 +90,7 @@ __all__ = [
     "StubModelProvider", "EchoModelProvider",
     "AnthropicToolAdapter", "OpenAIToolAdapter",
     # Tool
-    "BaseTool", "ToolRegistry", "CalculatorTool", "MockSearchTool",
+    "BaseTool", "ToolRegistry", "CalculatorTool", "WebSearchTool", "MockSearchTool",
     "MCPToolWrapper", "discover_mcp_tools",
     # Bus
     "AgentBus", "AgentMessage",

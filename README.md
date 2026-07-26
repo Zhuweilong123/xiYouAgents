@@ -4,7 +4,7 @@
   <p align="center">
     <img src="https://img.shields.io/badge/python-3.10+-blue" alt="Python">
     <img src="https://img.shields.io/badge/pydantic-2.0+-green" alt="Pydantic">
-    <img src="https://img.shields.io/badge/tests-136_passing-brightgreen" alt="Tests">
+    <img src="https://img.shields.io/badge/tests-137_passing-brightgreen" alt="Tests">
     <img src="https://img.shields.io/badge/license-MIT-yellow" alt="License">
   </p>
 </p>
@@ -175,11 +175,14 @@ async for obs in agent.run(task):
 | 工具 | 功能 |
 |------|------|
 | `calculator` | 安全数学表达式求值 (AST 白名单) |
-| `web_search` | 模拟互联网搜索 |
+| `web_search` | Bing 实时搜索 (国内 <1s，HTML 解析) |
 | `get_weather` | 实时天气查询 (wttr.in + IP 自动定位) |
 | `get_current_time` | 当前日期时间 (可指定时区) |
 
 基于 Pydantic 自动生成 JSON Schema，一行注册，LLM 直接调用。
+
+> **注意**: 沙僧是唯一配备工具的角色，其他三个角色（悟空/八戒/唐僧）纯推理不需要外部工具。
+> 搜索工具优先使用 Bing HTML 解析（国内低延迟），解析失败时自动回退 ddgs 库。
 
 ### 🎛️ 编排模式
 
@@ -224,6 +227,10 @@ async for evt in team.stream(
     ...
 ```
 
+- 每轮对话自动存档（含 Agent 内部状态）
+- GUI 历史会话浏览器：列表查看、双击恢复、删除管理
+- 聊天气泡根据【角色名】标记正确恢复角色的颜色/头像
+
 ---
 
 ## 项目结构
@@ -247,7 +254,7 @@ xiYouAgents/
     session_manager.py    # 会话持久化
     interaction_log.py    # 日志系统
   memory_system/          # SQLite+FTS5 记忆系统
-  tests/                  # 136 用例
+  tests/                  # 137 用例
   examples/               # 演示脚本
 ```
 

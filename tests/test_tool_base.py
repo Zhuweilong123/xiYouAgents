@@ -2,7 +2,7 @@
 
 import pytest
 
-from xiYouAgents.tool import ToolRegistry, CalculatorTool, MockSearchTool
+from xiYouAgents.tool import ToolRegistry, CalculatorTool, WebSearchTool, MockSearchTool
 from xiYouAgents.tool.base import BaseTool
 from xiYouAgents.model.interfaces import ToolDefinition
 
@@ -47,16 +47,32 @@ class TestCalculatorTool:
         assert "expression" in str(d.parameters)
 
 
-class TestMockSearchTool:
-    async def test_python_search(self):
-        tool = MockSearchTool()
-        result = await tool.execute(query="python programming")
-        assert "Python" in result
+class TestWebSearchTool:
+    def test_to_definition(self):
+        tool = WebSearchTool()
+        d = tool.to_definition()
+        assert d.name == "web_search"
+        assert "query" in str(d.parameters)
 
-    async def test_no_results(self):
+    def test_backward_compat_alias(self):
+        """MockSearchTool 别名仍可用."""
         tool = MockSearchTool()
-        result = await tool.execute(query="nonexistent_xyz")
-        assert "No results" in result
+        assert isinstance(tool, WebSearchTool)
+        assert tool.name == "web_search"
+
+    async def test_import_error_message(self, monkeypatch):
+        """搜索失败时返回明确的错误提示."""
+        tool = WebSearchTool()
+
+        # 模拟 _search 抛出异常
+        async def mock_to_thread(_fn, *args, **kwargs):
+            raise RuntimeError("Network unreachable")
+
+        import asyncio
+        monkeypatch.setattr(asyncio, "to_thread", mock_to_thread)
+        result = await tool.execute(query="python")
+        assert "搜索失败" in result
+        assert "Network unreachable" in result
 
 
 class TestToolRegistry:

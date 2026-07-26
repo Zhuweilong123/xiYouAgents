@@ -675,22 +675,38 @@ class XiYouWindow(QMainWindow):
         self._conversation_history = session.conversation
         self._session_id = session.id
 
-        # 渲染历史消息
+        # 渲染历史消息 — 根据【角色名】标记追踪当前说话人
+        # 反向映射: 中文显示名 → 内部角色 key
+        _REVERSE_ROLE: dict[str, str] = {v: k for k, v in ROLE_NAMES.items()}
+        current_role = "system"
+
         for line in session.conversation.split("\n"):
-            line = line.strip()
-            if not line:
+            stripped = line.strip()
+            if not stripped:
                 continue
-            if line.startswith("【"):
-                self.chat.add_separator(line.strip("【】"))
-            elif line.startswith("[") and "]" in line:
-                role = line[1:].split("]")[0].strip()
-                content = line[len(role)+2:].strip()
-                if role in ROLE_NAMES:
-                    self.chat.append_token(role, content)
-            elif line.startswith("──") and line.endswith("──"):
-                self.chat.add_separator(line.strip("──"))
-            elif line:
-                self.chat.append_token("system", line)
+
+            # 1) 【角色名】标记行 — 切换当前角色，支持同行内容
+            if stripped.startswith("【") and "】" in stripped:
+                # 取角色名: 【悟空】→ 悟空
+                end = stripped.index("】")
+                display_name = stripped[1:end]
+                current_role = _REVERSE_ROLE.get(display_name, display_name)
+                # 同一行】后面可能还有内容
+                tail = stripped[end + 1:].strip()
+                if tail and current_role in ROLE_NAMES:
+                    self.chat.append_token(current_role, tail)
+                continue
+
+            # 2) 阶段分隔线
+            if stripped.startswith("──") and stripped.endswith("──"):
+                self.chat.add_separator(stripped.strip("──"))
+                continue
+
+            # 3) 普通内容行 — 使用当前追踪的角色
+            if current_role in ROLE_NAMES:
+                self.chat.append_token(current_role, stripped)
+            else:
+                self.chat.append_token("system", stripped)
 
         self.status_label.setText(f"已恢复会话: {session.task[:30]}...")
         new_session_marker()

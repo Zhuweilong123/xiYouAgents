@@ -77,12 +77,13 @@ class CalculatorTool(BaseTool):
 
 
 # ---------------------------------------------------------------------------
-# MockSearch
+# WebSearch
 # ---------------------------------------------------------------------------
 
 class SearchInput(BaseModel):
     """搜索工具的输入参数."""
     query: str = Field(description="搜索查询字符串")
+    max_results: int = Field(default=5, description="最大返回结果数，默认 5")
 
 
 # ---------------------------------------------------------------------------
@@ -255,25 +256,171 @@ class TimeTool(BaseTool):
 
 
 # ---------------------------------------------------------------------------
-# MockSearch
+# WebSearch (Bing HTML scraping + ddgs fallback)
 # ---------------------------------------------------------------------------
 
-class MockSearchTool(BaseTool):
-    """模拟搜索工具 — 返回固定的假搜索结果."""
+class WebSearchTool(BaseTool):
+    """互联网搜索工具 — Bing 搜索结果抓取，国内网络低延迟.
+
+    实现策略:
+      1. 直接请求 Bing 搜索页，解析 HTML 提取结果 (国内 <2s)
+      2. 解析失败时回退到 ddgs 库 (需 pip install ddgs)
+    """
 
     name = "web_search"
-    description = "搜索互联网获取信息。输入搜索查询，返回相关结果摘要。"
+    description = (
+        "搜索互联网获取实时信息。输入搜索查询，返回相关结果摘要和链接。"
+        "适用于查找最新资讯、技术文档、概念解释等。"
+    )
     parameters_schema = SearchInput
 
-    _fake_results: dict[str, str] = {
-        "python": "Python 是一种解释型、面向对象的高级编程语言。",
-        "design pattern": "设计模式是软件设计中常见问题的可复用解决方案。",
-        "agent": "AI Agent 是能够自主感知环境并采取行动实现目标的智能系统。",
-    }
+    _SNIPPET_MAX_CHARS: int = 300
+    _BING_URL = "https://www.bing.com/search"
 
-    async def execute(self, query: str) -> str:
-        query_lower = query.lower()
-        for key, result in self._fake_results.items():
-            if key in query_lower:
-                return f"[MockSearch] {result}"
-        return f"[MockSearch] No results found for: {query}"
+    async def execute(self, query: str, max_results: int = 5) -> str:
+        """执行网络搜索."""
+        import asyncio
+
+        try:
+            results = await asyncio.to_thread(self._search, query, max_results)
+        except Exception as exc:
+            return f"搜索失败: {exc}"
+
+        if not results:
+            return f"未找到与 '{query}' 相关的结果，请尝试更换关键词。"
+
+        lines = [f"搜索: {query}"]
+        for i, r in enumerate(results, 1):
+            title = r.get("title", "无标题")
+            body = r.get("body", "")
+            href = r.get("href", "")
+            if len(body) > self._SNIPPET_MAX_CHARS:
+                body = body[:self._SNIPPET_MAX_CHARS] + "…"
+            lines.append(f"{i}. {title}\n   {body}\n   {href}")
+
+        return "\n\n".join(lines)
+
+    @staticmethod
+    def _search(query: str, max_results: int) -> list[dict]:
+        """同步搜索: 优先 Bing HTML 解析，失败回退 ddgs."""
+        results = _search_bing(query, max_results)
+        if results:
+            return results
+        return _search_ddgs(query, max_results)
+
+
+# ======================================================================
+# Bing HTML 解析 (国内低延迟)
+# ======================================================================
+
+def _search_bing(query: str, max_results: int) -> list[dict]:
+    """从 Bing 搜索结果页提取摘要."""
+    import re
+    import urllib.request
+    import urllib.parse
+    import html as _html
+
+    url = f"{WebSearchTool._BING_URL}?q={urllib.parse.quote(query)}"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+    })
+
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        raw = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return []
+
+    # 解码 HTML 实体 (&ensp; &#0183; 等)
+    html = _html.unescape(raw)
+
+    results: list[dict] = []
+    tag_strip = re.compile(r'<[^>]+>')
+    ws_norm = re.compile(r'\s+')
+
+    # 匹配 <li class="b_algo"> ... </li>
+    algo_pattern = re.compile(
+        r'<li\s[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>(.*?)</li>',
+        re.DOTALL,
+    )
+
+    for algo in algo_pattern.finditer(html):
+        if len(results) >= max_results:
+            break
+        block = algo.group(1)
+
+        # 提取 <a href="..."><h2>标题</h2></a>
+        a_match = re.search(
+            r'<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>',
+            block, re.DOTALL,
+        )
+        if not a_match:
+            continue
+
+        href = a_match.group(1)
+        title_raw = a_match.group(2)
+
+        # 移除 Bing 的域名/breadcrumb 标签:
+        #   <div class="tptt">domain</div>   → 域名
+        #   <div class="tpmeta">...</div>     → URL breadcrumb
+        title_clean = re.sub(
+            r'<div[^>]*class="[^"]*\b(?:tptt|tpmeta)\b[^"]*"[^>]*>.*?</div>',
+            '', title_raw, flags=re.DOTALL,
+        )
+
+        # 提取纯文本
+        title = tag_strip.sub(' ', title_clean)
+
+        # 残余清理
+        if '›' in title:
+            title = title.rsplit('›', 1)[-1]
+        title = re.sub(r'^https?://\S+\s*', '', title)
+        title = ws_norm.sub(' ', title).strip()
+
+        if not title or len(title) < 4:
+            continue
+
+        # 提取摘要 — 多个可能的 class
+        body = ""
+        for cls in ("b_caption", "b_lineclamp", "b_algoSlug", "b_attribution"):
+            for m in re.finditer(
+                rf'<(?:p|div)[^>]*class="[^"]*\b{cls}\b[^"]*"[^>]*>(.*?)</(?:p|div)>',
+                block, re.DOTALL,
+            ):
+                text = tag_strip.sub('', m.group(1)).strip()
+                text = ws_norm.sub(' ', text)
+                if len(text) > len(body):
+                    body = text
+
+        results.append({"title": title, "body": body, "href": href})
+
+    return results
+
+
+# ======================================================================
+# ddgs 回退 (国外网络 / Bing 解析失败时)
+# ======================================================================
+
+def _search_ddgs(query: str, max_results: int) -> list[dict]:
+    """ddgs 库搜索 — 回退方案."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            return []
+
+    try:
+        with DDGS(timeout=15) as ddgs:
+            return list(ddgs.text(query, max_results=max_results))
+    except Exception:
+        return []
+
+
+# 向后兼容别名
+MockSearchTool = WebSearchTool

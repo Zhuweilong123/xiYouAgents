@@ -12,13 +12,13 @@ import asyncio
 from xiYouAgents import Task
 from xiYouAgents.agent import SimpleAgent
 from xiYouAgents.model import StubModelProvider, ModelResponse
-from xiYouAgents.tool import ToolRegistry, MockSearchTool
+from xiYouAgents.tool import ToolRegistry, WebSearchTool
 from xiYouAgents.orchestration import HierarchicalOrchestrator
 
 
 async def main():
     tools = ToolRegistry()
-    tools.register(MockSearchTool())
+    tools.register(WebSearchTool())
 
     agents = {
         "manager": SimpleAgent(

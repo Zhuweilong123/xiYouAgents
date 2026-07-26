@@ -369,7 +369,8 @@ class P2PAgent(SimpleAgent):
     async def _execute(self, task_id: str, description: str) -> str:
         self._task_count += 1
         self._just_spoke = True  # 发言后冷却, 下一轮不抢
-        if (l := _get_ilog()): l.info(f"[{self.name}] 执行 (load={self._task_count}) — 上下文 {len(description)}字")
+        ilog = _get_ilog()
+        if ilog: ilog.info(f"[{self.name}] 执行 (load={self._task_count}) — 上下文 {len(description)}字")
         from ..types import Task as AgentTask
 
         task = AgentTask(id=task_id or "p2p_task", description=description)
@@ -377,14 +378,20 @@ class P2PAgent(SimpleAgent):
         async for evt in self.run_streaming(task):
             if evt["type"] == "token":
                 result_parts.append(evt["content"])
-                # 逐 token 广播到 bus (供 GUI 实时订阅)
                 await self._publish(f"task.stream.{task_id}", {
                     "agent": self.name,
                     "content": evt["content"],
                     "task_id": task_id,
                 })
+            elif evt["type"] == "tool_call":
+                tool_name = evt.get("name", "?")
+                tool_args = evt.get("arguments", {})
+                if ilog: ilog.info(f"[{self.name}] 🔧 调用工具: {tool_name}({tool_args})")
+            elif evt["type"] == "tool_result":
+                tool_content = evt.get("content", "")
+                if ilog: ilog.info(f"[{self.name}] 📋 工具结果 ({len(tool_content)}字): {tool_content[:200]}")
         result = "".join(result_parts)
-        if (l := _get_ilog()): l.info(f"[{self.name}] 输出 ({len(result)}字):\n{result}")
+        if ilog: ilog.info(f"[{self.name}] 输出 ({len(result)}字):\n{result}")
 
         await self._publish(Topic.TASK_DONE, {
             "task_id": task_id, "agent": self.name, "result": result,
