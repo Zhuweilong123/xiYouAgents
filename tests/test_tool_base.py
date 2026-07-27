@@ -60,16 +60,17 @@ class TestWebSearchTool:
         assert isinstance(tool, WebSearchTool)
         assert tool.name == "web_search"
 
-    async def test_import_error_message(self, monkeypatch):
-        """搜索失败时返回明确的错误提示."""
-        tool = WebSearchTool()
+    async def test_search_error_message(self, monkeypatch):
+        """搜索超时/失败时返回明确的错误提示."""
+        from xiYouAgents.tool import builtins as _m
 
         # 模拟 _search 抛出异常
-        async def mock_to_thread(_fn, *args, **kwargs):
+        def mock_search(*args, **kwargs):
             raise RuntimeError("Network unreachable")
 
-        import asyncio
-        monkeypatch.setattr(asyncio, "to_thread", mock_to_thread)
+        monkeypatch.setattr(_m, "_search_bing", mock_search)
+        monkeypatch.setattr(_m, "_search_ddgs", lambda *a, **k: [])
+        tool = WebSearchTool()
         result = await tool.execute(query="python")
         assert "搜索失败" in result
         assert "Network unreachable" in result

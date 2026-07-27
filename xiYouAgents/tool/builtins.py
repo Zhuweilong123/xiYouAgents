@@ -275,14 +275,20 @@ class WebSearchTool(BaseTool):
     parameters_schema = SearchInput
 
     _SNIPPET_MAX_CHARS: int = 300
-    _BING_URL = "https://www.bing.com/search"
+    _BING_URL = "https://cn.bing.com/search"
 
     async def execute(self, query: str, max_results: int = 5) -> str:
         """执行网络搜索."""
         import asyncio
 
         try:
-            results = await asyncio.to_thread(self._search, query, max_results)
+            loop = asyncio.get_running_loop()
+            results = await asyncio.wait_for(
+                loop.run_in_executor(_get_search_executor(), self._search, query, max_results),
+                timeout=12,
+            )
+        except asyncio.TimeoutError:
+            return "搜索超时: Bing 请求未在 12 秒内返回，请稍后重试。"
         except Exception as exc:
             return f"搜索失败: {exc}"
 
@@ -310,6 +316,23 @@ class WebSearchTool(BaseTool):
 
 
 # ======================================================================
+# 搜索专用线程池 (asyncio.to_thread 默认池与 urllib 不兼容)
+# ======================================================================
+
+import concurrent.futures as _cf
+
+_search_executor: _cf.ThreadPoolExecutor | None = None
+
+
+def _get_search_executor() -> _cf.ThreadPoolExecutor:
+    """懒加载搜索专用线程池，避免 asyncio 默认池的 urllib 超时问题."""
+    global _search_executor
+    if _search_executor is None:
+        _search_executor = _cf.ThreadPoolExecutor(max_workers=2)
+    return _search_executor
+
+
+# ======================================================================
 # Bing HTML 解析 (国内低延迟)
 # ======================================================================
 
@@ -319,6 +342,10 @@ def _search_bing(query: str, max_results: int) -> list[dict]:
     import urllib.request
     import urllib.parse
     import html as _html
+    import socket
+
+    # 双重超时保障: socket 级 + urlopen 级
+    socket.setdefaulttimeout(10)
 
     url = f"{WebSearchTool._BING_URL}?q={urllib.parse.quote(query)}"
     req = urllib.request.Request(url, headers={
@@ -327,10 +354,12 @@ def _search_bing(query: str, max_results: int) -> list[dict]:
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
         ),
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
     })
 
     try:
-        resp = urllib.request.urlopen(req, timeout=10)
+        resp = urllib.request.urlopen(req, timeout=8)
         raw = resp.read().decode("utf-8", errors="replace")
     except Exception:
         return []
@@ -364,24 +393,33 @@ def _search_bing(query: str, max_results: int) -> list[dict]:
         href = a_match.group(1)
         title_raw = a_match.group(2)
 
-        # 移除 Bing 的域名/breadcrumb 标签:
-        #   <div class="tptt">domain</div>   → 域名
-        #   <div class="tpmeta">...</div>     → URL breadcrumb
-        title_clean = re.sub(
-            r'<div[^>]*class="[^"]*\b(?:tptt|tpmeta)\b[^"]*"[^>]*>.*?</div>',
-            '', title_raw, flags=re.DOTALL,
-        )
+        # 提取纯文本: [domain] [URL-breadcrumb] › [标题]
+        full_text = tag_strip.sub(' ', title_raw)
+        full_text = ws_norm.sub(' ', full_text).strip()
 
-        # 提取纯文本
-        title = tag_strip.sub(' ', title_clean)
+        # 取最后一个面包屑分隔符之后的部分作为标题
+        title = full_text
+        for sep in [' › ', ' » ', ' - ']:
+            if sep in title:
+                parts = title.rsplit(sep, 1)
+                if len(parts) > 1 and len(parts[-1].strip()) >= 2:
+                    title = parts[-1].strip()
+                    break
 
-        # 残余清理
-        if '›' in title:
-            title = title.rsplit('›', 1)[-1]
+        # 去掉残留的域名/URL 前缀
+        title = re.sub(r'^[\w.-]+\s+', '', title)
         title = re.sub(r'^https?://\S+\s*', '', title)
         title = ws_norm.sub(' ', title).strip()
 
-        if not title or len(title) < 4:
+        # 如果提取后仍为空，用域名作为标题兜底
+        if not title or len(title) < 2:
+            from urllib.parse import urlparse
+            domain = urlparse(href).netloc.replace('www.', '')
+            domain = re.sub(r'^cn\.', '', domain)
+            if domain:
+                title = domain
+
+        if not title or len(title) < 2:
             continue
 
         # 提取摘要 — 多个可能的 class
