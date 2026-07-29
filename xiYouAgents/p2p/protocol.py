@@ -21,7 +21,7 @@ class Topic:
     # 任务生命周期
     TASK_NEW      = "task.new"       # 新任务广播 (broadcast)
     TASK_CLAIM    = "task.claim"     # 认领请求 → AuthCenter (directed)
-    TASK_GRANT    = "task.grant"     # 认领授权 ← AuthCenter (directed)
+    TASK_GRANT    = "task.grant"     # 认领授权 ← AuthCenter (broadcast, 编排器需感知)
     TASK_DENY     = "task.deny"      # 认领拒绝 ← AuthCenter (directed)
     TASK_TRANSFER = "task.transfer"  # 超时转派 (directed)
     TASK_DONE     = "task.done"      # 任务完成 (broadcast)

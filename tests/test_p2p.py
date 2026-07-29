@@ -304,6 +304,135 @@ class TestAuthCenter:
         await auth.stop()
         await bus.close()
 
+    async def test_grant_is_broadcast_to_observer(self):
+        """回归: GRANT 必须广播, 非 winner 的旁观者(编排器 orch)也能收到.
+
+        此前 GRANT recipient=winner, 总线只投递给 winner, 编排器收不到
+        导致 Gate check 静默计时不被重置, 误判"全员跳过"提前终止对话.
+        """
+        bus = AgentBus()
+        auth = AuthCenter(bus, collect_window=0.05)
+        await auth.listen()
+
+        winner_grants, observer_grants = [], []
+        bus.subscribe("wukong", Topic.TASK_GRANT,
+                      lambda m: winner_grants.append(m))
+        # "orch" 不是竞标者, 模拟编排器 — 必须也能收到 GRANT
+        bus.subscribe("orch", Topic.TASK_GRANT,
+                      lambda m: observer_grants.append(m))
+
+        await bus.publish(AgentMessage(
+            sender="wukong", topic=Topic.TASK_CLAIM,
+            payload={"task_id": "t9"},
+        ))
+        await asyncio.sleep(0.15)
+
+        assert len(winner_grants) == 1
+        assert len(observer_grants) == 1, "编排器(非winner)应收到 GRANT 广播"
+        assert observer_grants[0].payload["holder"] == "wukong"
+
+        await auth.stop()
+        await bus.close()
+
+    async def test_transfer_grants_target_atomically(self):
+        """转派经 AuthCenter 原子登记授权, 与后续竞价互斥 (单一执行者)."""
+        bus = AgentBus()
+        auth = AuthCenter(bus, collect_window=0.05)
+        await auth.listen()
+
+        grants = []
+        bus.subscribe("bajie", Topic.TASK_GRANT, lambda m: grants.append(m))
+
+        # shaheshang 超载, 转派给 bajie
+        await bus.publish(AgentMessage(
+            sender="shaheshang", topic=Topic.TASK_TRANSFER,
+            payload={"task_id": "t5", "from": "shaheshang", "to": "bajie",
+                     "task": {"id": "t5", "description": "执行任务"}},
+        ))
+        await asyncio.sleep(0.05)
+
+        # bajie 应被登记为 holder, 且 GRANT 携带 task (接收方没在竞价)
+        assert auth.get_holder("t5") == "bajie"
+        bajie_grants = [g for g in grants if g.payload.get("holder") == "bajie"]
+        assert len(bajie_grants) == 1
+        assert bajie_grants[0].payload.get("task", {}).get("description") == "执行任务"
+
+        # 后续竞价 CLAIM 应被拒绝 (任务已归 bajie)
+        denials = []
+        bus.subscribe("tangseng", Topic.TASK_DENY, lambda m: denials.append(m))
+        await bus.publish(AgentMessage(
+            sender="tangseng", topic=Topic.TASK_CLAIM,
+            payload={"task_id": "t5"},
+        ))
+        await asyncio.sleep(0.05)
+        assert len(denials) == 1
+        assert auth.get_holder("t5") == "bajie"
+
+        await auth.stop()
+        await bus.close()
+
+    async def test_transfer_rejected_when_already_claimed(self):
+        """任务已被竞价认领后, 转派请求应被拒绝 (holder 不被覆盖)."""
+        bus = AgentBus()
+        auth = AuthCenter(bus, collect_window=0.05)
+        await auth.listen()
+
+        # tangseng 先竞价认领
+        await bus.publish(AgentMessage(
+            sender="tangseng", topic=Topic.TASK_CLAIM,
+            payload={"task_id": "t6"},
+        ))
+        await asyncio.sleep(0.15)
+        assert auth.get_holder("t6") == "tangseng"
+
+        # shaheshang 再转派 → 应被拒, holder 不变, bajie 不获授权
+        bajie_grants = []
+        bus.subscribe("bajie", Topic.TASK_GRANT, lambda m: bajie_grants.append(m))
+        await bus.publish(AgentMessage(
+            sender="shaheshang", topic=Topic.TASK_TRANSFER,
+            payload={"task_id": "t6", "from": "shaheshang", "to": "bajie",
+                     "task": {"id": "t6", "description": "x"}},
+        ))
+        await asyncio.sleep(0.05)
+        assert auth.get_holder("t6") == "tangseng"
+        assert len(bajie_grants) == 0
+
+        await auth.stop()
+        await bus.close()
+
+    async def test_transfer_cancels_queued_bid(self):
+        """转派授权后, 该任务上排队的竞价不得再顶掉转派 holder (互斥)."""
+        bus = AgentBus()
+        auth = AuthCenter(bus, collect_window=0.1)  # 窗口稍长, 便于插入转派
+        await auth.listen()
+
+        grants, denials = [], []
+        # GRANT 是广播, 单个 observer 即可捕获全部 (避免多订阅者重复计数)
+        bus.subscribe("observer", Topic.TASK_GRANT, lambda m: grants.append(m))
+        bus.subscribe("tangseng", Topic.TASK_DENY, lambda m: denials.append(m))
+
+        # 1. tangseng 先发 CLAIM (进入收集窗口)
+        await bus.publish(AgentMessage(
+            sender="tangseng", topic=Topic.TASK_CLAIM,
+            payload={"task_id": "t8", "load": 0, "capability": 0.9},
+        ))
+        # 2. 窗口未关闭时, shaheshang 转派给 bajie
+        await bus.publish(AgentMessage(
+            sender="shaheshang", topic=Topic.TASK_TRANSFER,
+            payload={"task_id": "t8", "from": "shaheshang", "to": "bajie",
+                     "task": {"id": "t8", "description": "x"}},
+        ))
+        await asyncio.sleep(0.2)  # 等原仲裁窗口关闭
+
+        # holder 必须是 bajie (转派优先), tangseng 不得被授权, 且应收到 DENY
+        assert auth.get_holder("t8") == "bajie"
+        assert len([g for g in grants if g.payload.get("holder") == "bajie"]) == 1
+        assert len([g for g in grants if g.payload.get("holder") == "tangseng"]) == 0
+        assert len(denials) == 1
+
+        await auth.stop()
+        await bus.close()
+
 
 # ======================================================================
 # P2P Agent Tests
@@ -380,6 +509,59 @@ class TestP2PAgent:
         await agent.close()
         await bus.close()
 
+    async def test_transfer_grant_execution(self):
+        """转派授权 (GRANT 带 task 且无 _active_claiming) → 接收方直接执行."""
+        from xiYouAgents.p2p.agent import P2PAgent
+        bus = AgentBus()
+        auth = AuthCenter(bus)
+
+        agent = P2PAgent(
+            name="worker",
+            model=StubModelProvider(responses=[
+                ModelResponse(content="转派任务完成", finish_reason="stop"),
+            ]),
+            profile=AgentProfile(role="worker", capability_tags=["execute"]),
+            bus=bus, auth_center=auth,
+        )
+        await agent.listen([Topic.TASK_GRANT])
+
+        done = []
+        bus.subscribe("observer", Topic.TASK_DONE, lambda m: done.append(m))
+
+        # 模拟 AuthCenter 的转派授权 GRANT (holder=worker, 带 task)
+        await bus.publish(AgentMessage(
+            sender="auth_center", topic=Topic.TASK_GRANT,
+            payload={"task_id": "t7", "holder": "worker",
+                     "task": {"id": "t7", "description": "转派的任务"}},
+        ))
+        await asyncio.sleep(0.3)
+
+        assert agent.state.step_count > 0, "转派授权应触发执行"
+        assert len(done) == 1
+        assert done[0].payload.get("agent") == "worker"
+        await agent.close()
+        await bus.close()
+
+    async def test_no_duplicate_execution(self):
+        """同一 task_id 不会被重复执行 (转派/竞价/接盘任何路径)."""
+        from xiYouAgents.p2p.agent import P2PAgent
+        bus = AgentBus()
+        agent = P2PAgent(
+            name="worker",
+            model=StubModelProvider(responses=[
+                ModelResponse(content="结果", finish_reason="stop"),
+            ]),
+            profile=AgentProfile(role="worker", capability_tags=["execute"]),
+            bus=bus,
+        )
+        r1 = await agent._execute("dup1", "任务")
+        r2 = await agent._execute("dup1", "任务")  # 同一 task_id 再次
+        assert r1 != "", "第一次应正常执行"
+        assert r2 == "", "第二次应被防重复守卫跳过"
+        assert agent._task_count == 1, "只应执行一次"
+        await agent.close()
+        await bus.close()
+
 
 # ======================================================================
 # P2P XiYouTeam Tests
@@ -405,8 +587,8 @@ class TestP2PXiYouTeam:
         await team.close()
 
     async def test_willingness_fallback(self):
-        """意愿评估解析失败应默认 0.5 (中等意愿, 不退出)."""
-        from xiYouAgents.p2p.agent import P2PAgent
+        """意愿评估解析失败应默认 0.1 (低意愿+低增益)."""
+        from xiYouAgents.p2p.agent import P2PAgent, WillingnessResult
         bus = AgentBus()
         auth = AuthCenter(bus)
         shs = P2PAgent(
@@ -418,12 +600,14 @@ class TestP2PXiYouTeam:
             bus=bus, auth_center=auth,
         )
         result = await shs.assess_willingness("设计认证系统")
-        assert 0.0 < result <= 1.0, f"fallback should be 0~1, got {result}"
+        assert isinstance(result, WillingnessResult)
+        assert 0.0 < result.willingness <= 1.0, f"willingness={result.willingness}"
+        assert 0.0 < result.novelty_gain <= 1.0, f"novelty_gain={result.novelty_gain}"
         await bus.close()
 
     async def test_willingness_parsed(self):
-        """意愿评估正常解析应返回钳制后的 float."""
-        from xiYouAgents.p2p.agent import P2PAgent
+        """意愿评估正常解析应返回 WillingnessResult."""
+        from xiYouAgents.p2p.agent import P2PAgent, WillingnessResult
         import json
         bus = AgentBus()
         auth = AuthCenter(bus)
@@ -439,9 +623,39 @@ class TestP2PXiYouTeam:
             bus=bus, auth_center=auth,
         )
         result = await wk.assess_willingness("设计认证系统")
-        assert 0.05 <= result <= 1.0, f"willingness should be clamped, got {result}"
-        # 0.9 在范围内
-        assert result == 0.9, f"expected 0.9, got {result}"
+        assert isinstance(result, WillingnessResult)
+        assert 0.05 <= result.willingness <= 1.0, f"willingness={result.willingness}"
+        assert result.willingness == 0.9, f"expected 0.9, got {result.willingness}"
+        # 旧格式 JSON 无 novelty_gain → 默认 0.5 钳制后仍为 0.5
+        assert result.novelty_gain == 0.5, f"novelty_gain default should be 0.5, got {result.novelty_gain}"
+        await bus.close()
+
+    async def test_willingness_full_fields(self):
+        """意愿评估包含 novelty_gain 字段."""
+        from xiYouAgents.p2p.agent import P2PAgent, WillingnessResult
+        import json
+        bus = AgentBus()
+        auth = AuthCenter(bus)
+        wk = P2PAgent(
+            name="wukong",
+            model=StubModelProvider(responses=[
+                ModelResponse(
+                    content=json.dumps({
+                        "willingness": 0.3,
+                        "novelty_gain": 0.15,
+                        "reason": "话题已充分讨论",
+                    }),
+                    finish_reason="stop",
+                ),
+            ]),
+            profile=ROLE_PROFILES["wukong"],
+            bus=bus, auth_center=auth,
+        )
+        result = await wk.assess_willingness("已经讨论完了")
+        assert isinstance(result, WillingnessResult)
+        assert result.willingness == 0.3
+        assert result.novelty_gain == 0.15
+        assert "话题已充分讨论" in result.reason
         await bus.close()
 
     async def test_directed_mention(self):

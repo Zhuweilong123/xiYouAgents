@@ -88,6 +88,8 @@ class P2PXiYouTeamConfig:
     keep_recent: int = 20
     llm_gate: bool = True  # LLM 准入判断 (Agent 自主决定是否发言)
     max_turns: int = 12
+    low_novelty_threshold: float = 0.3   # 信息增益低于此值视为"低增益轮"
+    max_low_novelty_rounds: int = 2      # 连续低增益轮数触发对话结束
 
     # 默认从 .env 创建模型
     @classmethod
@@ -282,6 +284,7 @@ class P2PXiYouTeam:
 
         last_speaker = ""
         premature_end = False
+        consecutive_low_novelty = 0
         for turn in range(1, max_turns + 1):
             ilog.info(f"--- Turn {turn}/{max_turns} ---")
             yield {"phase": "system", "agent": "system",
@@ -289,6 +292,7 @@ class P2PXiYouTeam:
                    "event": "round_start"}
 
             result = ""
+            gate_stats: dict = {}
             # @指定 → 流式执行 (逐 token yield, 与广播路径一致)
             if directed_to and directed_to in self._agents:
                 yield {"phase": "debate", "agent": "system",
@@ -303,9 +307,12 @@ class P2PXiYouTeam:
                     else:
                         yield evt
                 directed_to = None
+                # @指定执行轮: 重置低增益计数 (执行轮不算讨论空转)
+                consecutive_low_novelty = 0
             else:
                 async for evt in self._broadcast_and_stream(
                     conversation, "general", "debate",
+                    gate_stats=gate_stats,
                 ):
                     if evt.get("event") == "result":
                         result = evt["content"]
@@ -331,6 +338,44 @@ class P2PXiYouTeam:
             # 拼接时带上说话人标签，让模型明确知道每段话是谁说的
             speaker = ROLE_DISPLAY_NAMES.get(last_speaker, last_speaker)
             conversation += f"\n\n【{speaker}】\n{result}"
+
+            # ── 信息增益判定: 低增益 或 唐僧终止信号 → 累计 → 结束
+            tangseng_closed = (
+                last_speaker == "tangseng"
+                and self._detect_closure(result)
+            )
+            round_max_novelty = gate_stats.get("max_novelty_gain", 1.0)
+            thresh = self._config.low_novelty_threshold
+            max_low = self._config.max_low_novelty_rounds
+
+            if round_max_novelty < thresh or tangseng_closed:
+                consecutive_low_novelty += 1
+                reasons: list[str] = []
+                if round_max_novelty < thresh:
+                    reasons.append(f"max_novelty={round_max_novelty:.2f}<{thresh}")
+                if tangseng_closed:
+                    reasons.append("唐僧终止信号")
+                ilog.info(
+                    f">>> 低增益轮 {consecutive_low_novelty}/{max_low} "
+                    f"({', '.join(reasons)})"
+                )
+                if consecutive_low_novelty >= max_low:
+                    ilog.info(
+                        f">>> 连续 {consecutive_low_novelty} 轮低增益, "
+                        f"对话结束"
+                    )
+                    yield {"phase": "system", "agent": "system",
+                           "content": "话题已充分讨论，对话自然结束",
+                           "event": "complete"}
+                    premature_end = True
+                    break
+            else:
+                if consecutive_low_novelty > 0:
+                    ilog.info(
+                        f">>> 低增益计数器重置 "
+                        f"(max_novelty={round_max_novelty:.2f} >= {thresh})"
+                    )
+                consecutive_low_novelty = 0
 
             # ── 每轮结束存盘 ──
             self._save_snapshot(task_description, conversation, last_speaker)
@@ -427,7 +472,8 @@ class P2PXiYouTeam:
     # ==================================================================
 
     async def _broadcast_and_stream(self, description: str,
-                                     task_type: str, phase: str
+                                     task_type: str, phase: str,
+                                     gate_stats: Optional[dict] = None,
                                      ) -> AsyncIterator[dict]:
         """
         发布广播任务 → 逐 token yield → 最后 yield result sentinel.
@@ -449,10 +495,16 @@ class P2PXiYouTeam:
         done = asyncio.Event()
         result_text = ""
         gate_results: dict[str, dict] = {}  # agent → {willingness, load}
+        granted = False  # 有 agent 被 AuthCenter 授权, 正在执行
+        granted_holder = ""  # GRANT 的 holder, 只放行其 token 防串话
 
         async def _on_token(msg: AgentMessage) -> None:
             pl = msg.payload or {}
             if pl.get("task_id") == task_id:
+                # 只放行 GRANT holder 的 token: 若因异常出现多个执行者
+                # 对同一 task_id 流式输出, 丢弃非 holder 的, 防止串话。
+                if granted_holder and pl.get("agent") != granted_holder:
+                    return
                 q.put_nowait(pl)
 
         async def _on_done(msg: AgentMessage) -> None:
@@ -467,16 +519,19 @@ class P2PXiYouTeam:
             pl = msg.payload or {}
             gate_results[pl.get("agent", msg.sender)] = {
                 "willingness": pl.get("willingness", 0.5),
+                "novelty_gain": pl.get("novelty_gain", 0.5),
                 "load": pl.get("load", 0),
             }
 
         async def _on_grant(msg: AgentMessage) -> None:
-            nonlocal elapsed
+            nonlocal elapsed, granted, granted_holder
             pl = msg.payload or {}
             if pl.get("task_id") == task_id:
                 # AuthCenter 已授权 → 即将开始执行。
-                # 重置静默计时，防止 Gate Check 在 LLM 首 token
-                # 延迟期间误判"无人发言"。
+                # 标记 granted 并重置静默计时，防止 Gate Check 在
+                # LLM 首 token 延迟期间误判"无人发言"。
+                granted = True
+                granted_holder = pl.get("holder", "")
                 elapsed = 0
                 ilog.info(f">>> GRANT {pl.get('holder', '?')} — 重置静默计时")
 
@@ -510,22 +565,44 @@ class P2PXiYouTeam:
             except asyncio.TimeoutError:
                 elapsed += 0.1
 
-                # 静默超时后检查意愿分: 若全员 ≤0.1 → 对话自然结束
+                # 静默超时后检查意愿分 + 信息增益
                 if not gate_checked and elapsed >= GATE_CHECK_DELAY:
                     gate_checked = True
                     gate_summary = ", ".join(
                         f"{a}={g.get('willingness', '?'):.2f}"
                         for a, g in sorted(gate_results.items())
                     ) if gate_results else "(无上报)"
-                    ilog.info(f">>> Gate check @ {GATE_CHECK_DELAY:.0f}s: {len(gate_results)}/4 [{gate_summary}]")
+                    # 计算本轮最高信息增益
+                    novelty_values = [g.get("novelty_gain", 0.5) for g in gate_results.values()]
+                    max_novelty = max(novelty_values) if novelty_values else 1.0
+                    novelty_summary = ", ".join(
+                        f"{a}={g.get('novelty_gain', '?'):.2f}"
+                        for a, g in sorted(gate_results.items())
+                    ) if gate_results else "(无上报)"
+                    ilog.info(
+                        f">>> Gate check @ {GATE_CHECK_DELAY:.0f}s: "
+                        f"{len(gate_results)}/4 [意愿: {gate_summary}] "
+                        f"[增益: {novelty_summary}] max_novelty={max_novelty:.2f}"
+                    )
+                    # 传出 max_novelty_gain 给调用方
+                    if gate_stats is not None:
+                        gate_stats["max_novelty_gain"] = max_novelty
                     if len(gate_results) >= 3:
                         all_skipped = all(
                             g.get("willingness", 0.5) <= 0.1
                             for g in gate_results.values()
                         )
-                        if all_skipped:
+                        # 已有 agent 被授权执行 → 不判全员跳过。
+                        # (willingness 低分可能是意愿评估解析失败的假值,
+                        #  但 GRANT 是 AuthCenter 的真实仲裁结果)
+                        if all_skipped and not granted:
                             ilog.info(">>> 全员跳过, 本轮无人可发言")
                             break
+                        if all_skipped and granted:
+                            ilog.info(
+                                ">>> 意愿分普遍偏低, 但已有 agent 执行中, "
+                                "继续等待其输出"
+                            )
 
         # 清理队列
         while not q.empty():
@@ -586,6 +663,22 @@ class P2PXiYouTeam:
                     clean = rest
                 return role, clean
         return None, text
+
+    # ── 唐僧终止信号检测 ──────────────────────────────────────────
+
+    # 唐僧输出中出现这些短语 → 判定讨论结束
+    _CLOSURE_PHRASES: tuple[str, ...] = (
+        "讨论结束", "对话结束",
+        "此事到此为止", "此事已定", "此事已了",
+        "都散了", "都散了罢", "散了吧",
+        "不必再议", "无需再争", "无需再议",
+        "到此为止", "到此结束",
+    )
+
+    @classmethod
+    def _detect_closure(cls, text: str) -> bool:
+        """检测唐僧输出中是否包含讨论终止信号."""
+        return any(phrase in text for phrase in cls._CLOSURE_PHRASES)
 
     @staticmethod
     def _format_history(history: list[dict]) -> str:

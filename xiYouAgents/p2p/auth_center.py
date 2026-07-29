@@ -75,6 +75,8 @@ class AuthCenter:
         claimant = msg.sender
         load = float(payload.get("load", 0))
         capability = float(payload.get("capability", 0))
+        willingness = float(payload.get("willingness", 0.5))
+        dynamic_limit = float(payload.get("dynamic_limit", 1))
 
         if not task_id or not claimant:
             return
@@ -99,10 +101,12 @@ class AuthCenter:
                     ),
                 }
 
-            # 记录 CLAIM
+            # 记录 CLAIM (保存所有评分参数)
             self._pending[task_id]["claims"][claimant] = {
                 "load": load,
                 "capability": capability,
+                "willingness": willingness,
+                "dynamic_limit": dynamic_limit,
             }
             logger.debug(
                 f"[AuthCenter] CLAIM {task_id} from {claimant} "
@@ -122,11 +126,15 @@ class AuthCenter:
             if not claims:
                 return
 
-            # 评分为每个 CLAIM 打分
+            # 评分: load_rate 越低越好, cap 越高越好, willingness 越高越好
+            # 意愿因子 0.3+0.7*w 范围 [0.335, 1.0], 意愿最低者得分约为最高者的 1/3
             scored = []
             for agent, info in claims.items():
-                load_rate = min(info["load"] / max(info.get("dynamic_limit", 1), 1), 1.0)
-                score = (1.0 - load_rate) * info["capability"]
+                dl = max(info.get("dynamic_limit", 1), 1)
+                load_rate = min(info["load"] / dl, 1.0)
+                w = info.get("willingness", 0.5)
+                willingness_factor = 0.3 + 0.7 * w
+                score = (1.0 - load_rate) * info["capability"] * willingness_factor
                 scored.append((agent, score, info))
 
             # 最高分获胜
@@ -137,9 +145,14 @@ class AuthCenter:
                 "timestamp": time.time(),
             }
 
+            # 构建竞标详情用于日志 (w=意愿, s=得分, l=负载率)
+            bid_details = ", ".join(
+                f"{a}(w={info.get('willingness', 0.5):.2f},lr={min(info['load']/max(info.get('dynamic_limit',1),1),1.0):.2f},s={s:.2f})"
+                for a, s, info in scored
+            )
             ilog.info(
                 f"[AuthCenter] 仲裁 {task_id}: "
-                f"{len(claims)}人竞标 → GRANT {winner} (score={best_score:.2f})"
+                f"{len(claims)}人竞标 → GRANT {winner} (score={best_score:.2f}) [{bid_details}]"
             )
 
             # GRANT 获胜者

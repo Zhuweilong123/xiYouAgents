@@ -11,6 +11,7 @@ P2PAgent — 去中心化智能体 (认领协议版).
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..agent.base import SimpleAgent
@@ -40,6 +41,14 @@ def _get_ilog():
         return None
 
 HEARTBEAT_INTERVAL = 5.0
+
+
+@dataclass
+class WillingnessResult:
+    """发言意愿 + 信息增益评估结果."""
+    willingness: float
+    novelty_gain: float
+    reason: str = ""
 
 
 class P2PAgent(SimpleAgent):
@@ -87,6 +96,7 @@ class P2PAgent(SimpleAgent):
         self._last_task_at: float = 0.0
         self._last_task_id: str = ""
         self._seen_task_done: dict[str, bool] = {}
+        self._executed: set[str] = set()  # 已执行的 task_id, 防重复执行
         self._silence_boost: bool = False  # 接盘模式, 临时降低阈值
 
     # ── 心跳 ──────────────────────────────────────────────────────
@@ -204,11 +214,24 @@ class P2PAgent(SimpleAgent):
             holder = payload.get("holder", "")
             # 只允许 AuthCenter 指定的 holder 执行，防止竞态下
             # 其他尚在退避中的 Agent 也误触发 on_granted
-            if (holder == self.name
-                    and self._active_claiming
+            if holder != self.name:
+                return
+            if (self._active_claiming
                     and self._active_claiming.task["id"] == task_id):
+                # 正常竞价获胜
                 await self._active_claiming.on_granted(self._publish)
                 self._active_claiming = None
+            else:
+                # 转派授权: 我没在竞价这个任务, AuthCenter 直接把任务判给我。
+                # AuthCenter 已原子登记我为 holder (与竞价互斥), 不会重复执行。
+                if getattr(self, '_seen_task_done', {}).get(task_id):
+                    return  # 任务已被完成, 不重复执行
+                task = payload.get("task", {})
+                desc = task.get("description", "")
+                if desc:
+                    if (l := _get_ilog()):
+                        l.info(f"[{self.name}] 接受转派授权, 执行 ({task_id[:8]})")
+                    await self._execute(task_id, desc)
 
         elif topic == Topic.TASK_DENY:
             if self._active_claiming:
@@ -218,12 +241,10 @@ class P2PAgent(SimpleAgent):
                 self._active_claiming = None
 
         elif topic == Topic.TASK_TRANSFER:
-            to_agent = payload.get("to", "")
-            if to_agent == self.name:
-                task = payload.get("task", {})
-                desc = task.get("description", "")
-                logger.info(f"[{self.name}] Received TRANSFER task")
-                await self._execute(task.get("id", ""), desc)
+            # 转派请求由 AuthCenter 统一仲裁 (见 AuthCenter._on_transfer),
+            # 登记成功后会广播 GRANT, 接收方凭 GRANT 执行。
+            # 此处不再直接执行, 避免与竞价通道并发导致同一任务被多人执行。
+            pass
 
         elif topic == Topic.TASK_NEW:
             task = payload
@@ -246,7 +267,8 @@ class P2PAgent(SimpleAgent):
             if (l := _get_ilog()): l.info(f"[{self.name}] 刚发言, 跳过本轮")
             # 上报意愿=0, 让编排器知道本轮不参与 (用于 Gate check 正确判断)
             await self._publish(f"task.gate.{task.get('id', '')}", {
-                "agent": self.name, "willingness": 0, "load": self.current_load,
+                "agent": self.name, "willingness": 0,
+                "novelty_gain": 0, "load": self.current_load,
             })
             return
         self._just_spoke = False
@@ -259,12 +281,13 @@ class P2PAgent(SimpleAgent):
         self._last_task_id = task_id
 
         # 1. 评估意愿 (总是执行, 不跳过)
-        willingness = await self.assess_willingness(description)
+        wresult = await self.assess_willingness(description)
 
-        # 上报意愿 (便于诊断)
+        # 上报意愿 + 信息增益 (便于诊断 + Gate check)
         await self._publish(f"task.gate.{task_id}", {
             "agent": self.name,
-            "willingness": willingness,
+            "willingness": wresult.willingness,
+            "novelty_gain": wresult.novelty_gain,
             "load": self.current_load,
         })
 
@@ -276,7 +299,8 @@ class P2PAgent(SimpleAgent):
             current_load=self.current_load,
             auth_center=self.auth,
             on_win=on_win,
-            willingness=willingness,
+            willingness=wresult.willingness,
+            is_done_fn=self._is_task_done,
         )
         self._active_claiming = claiming
         await claiming.run(
@@ -334,6 +358,15 @@ class P2PAgent(SimpleAgent):
         """降阈值重新竞价."""
         ilog = _get_ilog()
         task_id = task.get("id", "")
+        # 竞态防护: 赢家"正常完成并 release"与"超时未释放"在本节点都表现为
+        # is_claimed=False。接盘前最后确认任务没被正常完成, 避免重复执行。
+        if getattr(self, '_seen_task_done', {}).get(task_id):
+            msg = f"[{self.name}] Rebid 取消: {task_id[:8]} 已被正常完成"
+            if ilog:
+                ilog.info(msg)
+            else:
+                logger.info(msg)
+            return
         msg = f"[{self.name}] Rebid: taking over {task_id}"
         if ilog:
             ilog.info(msg)
@@ -351,6 +384,7 @@ class P2PAgent(SimpleAgent):
                     self._execute(t.get("id", ""), t.get("description", ""))
                 ),
                 willingness=0.7,
+                is_done_fn=self._is_task_done,
             )
             self._active_claiming = claiming
             await claiming.run(
@@ -360,6 +394,11 @@ class P2PAgent(SimpleAgent):
         finally:
             self._silence_boost = False
 
+    def _is_task_done(self, task_id: str) -> bool:
+        """任务是否已完成 — 被他人做完 (_seen_task_done) 或本 agent 已执行过."""
+        return (task_id in getattr(self, '_seen_task_done', {})
+                or task_id in self._executed)
+
     async def _publish_claim(self, topic: str, data: dict) -> None:
         """发 CLAIM 或 TASK_DONE 到 AuthCenter/bus."""
         await self._publish(topic, data)
@@ -367,6 +406,17 @@ class P2PAgent(SimpleAgent):
     # ── 任务执行 ──────────────────────────────────────────────────
 
     async def _execute(self, task_id: str, description: str) -> str:
+        # 防重复: 同一 task_id 只执行一次, 无论经转派/竞价/接盘哪条路径进来。
+        # (agent 借转派执行后, 其并行 _run_claiming 可能仍发出 CLAIM 并再次
+        #  被授权, 没有这个守卫就会把同一任务重做一遍)
+        if task_id and task_id in self._executed:
+            if (l := _get_ilog()):
+                l.info(f"[{self.name}] 跳过重复执行 ({task_id[:8]})")
+            return ""
+        self._executed.add(task_id)
+        if len(self._executed) > 50:  # 容量控制, 只留最近
+            self._executed = set(list(self._executed)[-25:])
+
         self._task_count += 1
         self._just_spoke = True  # 发言后冷却, 下一轮不抢
         ilog = _get_ilog()
@@ -405,21 +455,46 @@ class P2PAgent(SimpleAgent):
 
     # ── LLM 发言意愿评估 ──────────────────────────────────────────
 
-    async def assess_willingness(self, conversation: str) -> float:
+    async def assess_willingness(self, conversation: str) -> WillingnessResult:
         """
-        评估发言意愿 (0~1), 永不为 0 — 不决定参不参与, 只影响退避速度.
+        评估发言意愿 + 信息增益, 永不为 0.
+
+        willingness (0~1): 发言意愿 — 不决定参不参与, 只影响退避速度.
+        novelty_gain (0~1): 信息增益 — 最近一轮对话增加了多少新信息.
 
         Pydantic 约束输出 JSON:
-          {"willingness": 0.8, "reason": "有重要质疑需要提出"}
+          {"willingness": 0.8, "novelty_gain": 0.7, "reason": "有重要质疑需要提出"}
 
-        解析失败默认 0.5, 不静默退出.
+        解析失败默认 willingness=0.1, novelty_gain=0.1.
         """
         from ..types import Message, Role
         from pydantic import BaseModel
 
         class WillingnessDecision(BaseModel):
             willingness: float
+            novelty_gain: float = 0.5  # 默认 0.5 兼容旧模型输出
             reason: str = ""
+
+        # JSON Schema 严格约束 (用于 structured output)
+        _WILLINGNESS_JSON_SCHEMA = {
+            "type": "object",
+            "properties": {
+                "willingness": {
+                    "type": "number",
+                    "description": "发言意愿 0~1，永不归零，最低 0.05",
+                },
+                "novelty_gain": {
+                    "type": "number",
+                    "description": "最近一轮对话的信息增益 0~1，永不归零，最低 0.05",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "一句话评估理由",
+                },
+            },
+            "required": ["willingness", "novelty_gain", "reason"],
+            "additionalProperties": False,
+        }
 
         # 工具感知 — 让 Agent 知道手里有哪些武器再评估意愿
         tool_list = ""
@@ -432,21 +507,19 @@ class P2PAgent(SimpleAgent):
             f"角色定位: {self.system_prompt[:200]}\n"
             f"{tool_list}\n"
             f"=== 当前对话 ===\n{conversation[:1500]}\n=== 对话结束 ===\n\n"
-            f"评估你对当前讨论的参与意愿 (0~1):\n"
-            f"- 0.8~1.0: 你有独特能力必须参与 (你独有的工具/视角/职责)\n"
-            f"- 0.5~0.7: 有些想法但可让给别人\n"
-            f"- 0.2~0.4: 没什么特别要说的，但如果没人接话可以说\n"
-            f"- 0.05~0.15: 基本不该参与，仅作最后兜底\n"
-            f"关键: 如果你有可用工具，且对话中需要查事实/数据，你应给高分 (0.8+)。\n"
-            f"永不输出 0, 最低 0.05.\n"
-            f"输出 JSON: {{\"willingness\": 0.0~1.0, \"reason\": \"一句话理由\"}}"
+            f"评估两个指标 (0~1):\n"
+            f"1. willingness 发言意愿 — 你多想参与当前讨论\n"
+            f"  0.8+有独特能力/视角, 0.5~0.7有些想法, 0.2~0.4没啥说的, 0.05~0.15不该参与\n"
+            f"2. novelty_gain 信息增益 — 最近一轮发言给对话增加了多少新信息\n"
+            f"  0.8+全新观点/质疑/事实, 0.5~0.7实质补充, 0.2~0.4确认总结, 0.05~0.15纯重复\n"
+            f"关键: 有可用工具且对话需查事实→willingness给高分. 永不为0, 最低0.05.\n"
+            f"输出 JSON: {{\"willingness\": 0.5, \"novelty_gain\": 0.5, \"reason\": \"理由\"}}"
         )
 
         try:
             response = await asyncio.wait_for(
                 self.model.generate(
                     messages=[Message(role=Role.USER, content=prompt)],
-                    max_tokens=200,
                     temperature=0.1,
                     response_format={"type": "json_object"},
                 ),
@@ -454,21 +527,27 @@ class P2PAgent(SimpleAgent):
             )
             import json
             content = response.content.strip()
-            if "```" in content:
-                content = content.split("```")[1]
-                if content.startswith("json"):
-                    content = content[4:]
+            # 去掉可能的 markdown 代码块包裹
+            if content.startswith("```"):
+                # 取第一个 ``` 和最后一个 ``` 之间的内容
+                parts = content.split("```")
+                if len(parts) >= 3:
+                    content = parts[1]
+                    if content.startswith("json"):
+                        content = content[4:]
+                    content = content.strip()
             data = json.loads(content)
             decision = WillingnessDecision(**data)
             # 钳制在 [0.05, 1.0], 永不归零
             w = max(0.05, min(1.0, decision.willingness))
+            ng = max(0.05, min(1.0, decision.novelty_gain))
 
             ilog = _get_ilog()
             if ilog:
-                ilog.info(f"[{self.name}] Willingness={w:.2f} — {decision.reason[:80]}")
+                ilog.info(f"[{self.name}] Willingness={w:.2f} novelty={ng:.2f} — {decision.reason[:80]}")
             else:
-                logger.info(f"[{self.name}] Willingness={w:.2f} — {decision.reason[:80]}")
-            return w
+                logger.info(f"[{self.name}] Willingness={w:.2f} novelty={ng:.2f} — {decision.reason[:80]}")
+            return WillingnessResult(willingness=w, novelty_gain=ng, reason=decision.reason)
 
         except asyncio.TimeoutError:
             ilog = _get_ilog()
@@ -477,7 +556,7 @@ class P2PAgent(SimpleAgent):
                 ilog.warning(msg)
             else:
                 logger.warning(msg)
-            return 0.1
+            return WillingnessResult(willingness=0.1, novelty_gain=0.1, reason="API timeout")
 
         except Exception as exc:
             ilog = _get_ilog()
@@ -486,7 +565,7 @@ class P2PAgent(SimpleAgent):
                 ilog.warning(msg)
             else:
                 logger.warning(msg)
-            return 0.1
+            return WillingnessResult(willingness=0.1, novelty_gain=0.1, reason=f"parse error: {exc}")
 
     # ── 辅助 ──────────────────────────────────────────────────────
 

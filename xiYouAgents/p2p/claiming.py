@@ -29,6 +29,10 @@ from .protocol import (
 )
 
 logger = logging.getLogger(__name__)
+try:
+    from apps.interaction_log import log as ilog
+except Exception:
+    ilog = logger
 
 WinCallback = Callable[[dict], Any]
 
@@ -45,6 +49,7 @@ class TaskClaiming:
         auth_center,   # AuthCenter 实例
         on_win: WinCallback,
         willingness: float = 0.5,  # 发言意愿 0~1, 影响退避而非决定参不参与
+        is_done_fn: Optional[Callable[[str], bool]] = None,  # 任务是否已完成
     ):
         self.task = task
         self.profile = profile
@@ -53,6 +58,7 @@ class TaskClaiming:
         self._auth = auth_center
         self._on_win = on_win
         self._willingness = willingness
+        self._is_done_fn = is_done_fn
         self._claimed = False
         self._won_bid = False   # True=胜出, False=败北或未竞标
         self._done = asyncio.Event()
@@ -103,15 +109,24 @@ class TaskClaiming:
                 )
                 return
 
-            # 4. 向 AuthCenter 发 CLAIM (携带负载 + 上限 + 能力)
+            # 检查任务是否已完成 (被他人做完, 或本 agent 已借转派执行过):
+            # 已完成则放弃认领, 避免对同一任务二次授权/重复执行。
+            if self._is_done_fn and self._is_done_fn(task_id):
+                ilog.info(
+                    f"[{self.profile.role}] 任务 {task_id[:8]} 已完成, 放弃认领"
+                )
+                return
+
+            # 4. 向 AuthCenter 发 CLAIM (携带负载 + 上限 + 能力 + 意愿)
             await publish_fn(Topic.TASK_CLAIM, {
                 "task_id": task_id,
                 "load": self.current_load,
                 "dynamic_limit": threshold.compute_limit(sys_avg),
                 "capability": capability,
+                "willingness": self._willingness,
             })
-            logger.info(
-                f"[{self.profile.role}] CLAIM sent for {task_id} "
+            ilog.info(
+                f"[{self.profile.role}] CLAIM sent for {task_id[:8]} "
                 f"(w={self._willingness:.2f}, cap={capability:.2f})"
             )
 
@@ -128,8 +143,8 @@ class TaskClaiming:
         """收到 GRANT — 执行任务. _on_win → _execute 已发布 TASK_DONE."""
         self._claimed = True
         self._won_bid = True
-        logger.info(
-            f"[{self.profile.role}] GRANTED task {self.task['id']}"
+        ilog.info(
+            f"[{self.profile.role}] GRANTED task {self.task['id'][:8]}"
         )
         await self._on_win(self.task)
 
@@ -191,7 +206,7 @@ class TaskClaiming:
         第二级: 超时转派 (找最低负载者 @指定)
         """
         timeout = self.profile.silence_timeout
-        logger.info(
+        ilog.info(
             f"[{self.profile.role}] Level 1: silence {timeout}s "
             f"(load={self.current_load:.1f})"
         )
@@ -232,9 +247,9 @@ class TaskClaiming:
             exclude_self=self.profile.role
         )
         if least:
-            logger.info(
-                f"[{self.profile.role}] Level 2: transferring "
-                f"task {self.task['id']} → {least}"
+            ilog.info(
+                f"[{self.profile.role}] Level 2: 请求转派 "
+                f"{self.task['id'][:8]} → {least} (经 AuthCenter 仲裁)"
             )
             await publish_fn(Topic.TASK_TRANSFER, {
                 "task_id": self.task["id"],
@@ -243,7 +258,7 @@ class TaskClaiming:
                 "task": self.task,
             })
         else:
-            logger.warning(
+            ilog.warning(
                 f"[{self.profile.role}] No available agent "
-                f"for transfer, task {self.task['id']} lost"
+                f"for transfer, task {self.task['id'][:8]} lost"
             )
