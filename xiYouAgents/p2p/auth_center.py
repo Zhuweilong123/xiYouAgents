@@ -53,6 +53,7 @@ class AuthCenter:
 
     async def listen(self) -> None:
         self._bus.subscribe("auth_center", Topic.TASK_CLAIM, self._on_claim)
+        self._bus.subscribe("auth_center", Topic.TASK_TRANSFER, self._on_transfer)
 
     async def stop(self) -> None:
         self._bus.unsubscribe("auth_center")
@@ -165,6 +166,59 @@ class AuthCenter:
             for agent in claims:
                 if agent != winner:
                     await self._deny(task_id, agent, winner)
+
+    async def _on_transfer(self, msg: AgentMessage) -> None:
+        """
+        超载转派请求 — 由 AuthCenter 原子登记, 与竞价互斥 (同一任务只授权一人).
+
+        点对点转派保留 (超载者点名接班人), 但不再由接收方直接执行,
+        而是经 AuthCenter 登记后广播 GRANT, 接收方凭 GRANT 执行。
+        这样转派和竞价都过同一把 _lock, 先合法先得, 后到的一律拒绝。
+        """
+        payload = msg.payload or {}
+        task_id = payload.get("task_id", "")
+        target = payload.get("to", "")
+        requester = payload.get("from", msg.sender)
+        task = payload.get("task", {})
+        if not task_id or not target:
+            return
+
+        async with self._lock:
+            # 任务已被认领/授权 → 转派失败 (已有执行者, 无需再转派)
+            if task_id in self._grants:
+                ilog.info(
+                    f"[AuthCenter] 转派被拒: {task_id[:8]} 已归 "
+                    f"{self._grants[task_id]['holder']}, 忽略 {requester}→{target}"
+                )
+                return
+
+            # 取消该任务上排队中的竞价, 并 DENY 这些竞价者:
+            # 否则其仲裁窗口关闭后会把转派授予的 holder 顶掉, 造成重复授权。
+            pending = self._pending.pop(task_id, None)
+            if pending:
+                queued = list(pending.get("claims", {}).keys())
+                if queued:
+                    ilog.info(
+                        f"[AuthCenter] 转派优先: 取消 {task_id[:8]} 上 "
+                        f"{len(queued)}个排队竞价 ({', '.join(queued)})"
+                    )
+                    for agent in queued:
+                        await self._deny(task_id, agent, target)
+
+            # 任务空闲 → 原子登记 target 为 holder, 广播 GRANT (带任务内容)
+            self._grants[task_id] = {
+                "holder": target,
+                "timestamp": time.time(),
+            }
+            ilog.info(
+                f"[AuthCenter] 转派 {task_id[:8]}: {requester} → {target} (登记授权)"
+            )
+            # 转派授权必须带 task: 接收方没在竞价, 手里可能没有任务描述
+            await self._publish(Topic.TASK_GRANT, {
+                "task_id": task_id,
+                "holder": target,
+                "task": task,
+            }, recipient=None)
 
     async def _deny(self, task_id: str, claimant: str, holder: str) -> None:
         await self._publish(Topic.TASK_DENY, {
