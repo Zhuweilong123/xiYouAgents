@@ -76,6 +76,7 @@ class P2PAgent(SimpleAgent):
         max_tokens: int = 4096,
         temperature: float = 0.7,
         llm_gate_enabled: bool = True,
+        max_tool_calls_per_turn: int = 5,
     ):
         super().__init__(
             name=name, model=model, tools=tools,
@@ -84,6 +85,7 @@ class P2PAgent(SimpleAgent):
             max_history=max_history, keep_recent=keep_recent,
             max_tokens=max_tokens,
             temperature=temperature,
+            max_tool_calls_per_turn=max_tool_calls_per_turn,
         )
         self.profile = profile or ROLE_PROFILES.get(name, AgentProfile(role=name))
         self.auth = auth_center

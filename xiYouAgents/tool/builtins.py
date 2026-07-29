@@ -436,6 +436,23 @@ def _search_bing(query: str, max_results: int) -> list[dict]:
 
         results.append({"title": title, "body": body, "href": href})
 
+    # 相关性过滤: 结果标题或摘要必须包含查询关键词
+    # 避免 "皮亚诺公理" 搜出 "皮" 的词典条目
+    if results:
+        query_chars = [c for c in query if c.isalpha() or '一' <= c <= '鿿']
+        if len(query_chars) >= 2:
+            # 至少命中半数查询字 (最少 1 个)
+            min_hits = max(1, min(3, len(query_chars) // 2))
+            filtered = []
+            for r in results:
+                combined = (r.get("title", "") + r.get("body", "")).lower()
+                hits = sum(1 for c in query_chars if c.lower() in combined)
+                if hits >= min_hits:
+                    filtered.append(r)
+            if filtered:
+                results = filtered
+            # 全都不相关 → 返回空, 触发 ddgs 回退
+
     return results
 
 

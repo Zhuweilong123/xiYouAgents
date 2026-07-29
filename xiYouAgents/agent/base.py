@@ -238,12 +238,14 @@ class SimpleAgent(BaseAgent):
         keep_recent: int = 20,
         max_tokens: int = 4096,
         temperature: float = 0.7,
+        max_tool_calls_per_turn: int = 8,
     ):
         super().__init__(name, model, tools, memory_manager, system_prompt, bus, context)
         self.max_history = max_history
         self.keep_recent = min(keep_recent, max_history)
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.max_tool_calls_per_turn = max_tool_calls_per_turn
 
     # ── 消息构建 (think() 和 run_streaming() 共用) ───────────────
 
@@ -347,8 +349,35 @@ class SimpleAgent(BaseAgent):
             except Exception as exc:
                 logger.warning(f"[{self.name}] Archive failed: {exc}")
 
-        # 截断 — 保留最近 keep_recent 条
-        self._state.messages = self._state.messages[-self.keep_recent:]
+        # 截断 — 保留最近 keep_recent 条, 但不拆散 tool_calls ↔ tool 配对
+        keep = min(self.keep_recent, total)
+        trimmed = self._state.messages[-keep:]
+
+        # 如果截断后第一条是 tool 角色, 往前扫描找到对应的 assistant(tool_calls)
+        # 否则 API 会报 "tool must be a response to a preceding tool_calls"
+        while trimmed and trimmed[0].role == Role.TOOL:
+            keep += 1
+            if keep > total:
+                break
+            trimmed = self._state.messages[-keep:]
+        # 同样, 如果截断后第一条是 tool 消息但没有前置 assistant, 向后去掉孤儿 tool
+        first_non_tool = 0
+        while (first_non_tool < len(trimmed)
+               and trimmed[first_non_tool].role == Role.TOOL):
+            # 检查前面是否有对应的 assistant(tool_calls)
+            has_parent = any(
+                m.role == Role.ASSISTANT
+                and getattr(m, 'tool_calls', None)
+                for m in self._state.messages[-keep:-keep + first_non_tool]
+            )
+            if not has_parent:
+                first_non_tool += 1
+            else:
+                break
+        if first_non_tool > 0:
+            trimmed = trimmed[first_non_tool:]
+
+        self._state.messages = trimmed
         logger.debug(
             f"[{self.name}] State trimmed: {total} → {len(self._state.messages)}"
         )
@@ -403,9 +432,18 @@ class SimpleAgent(BaseAgent):
         """
         # 不 reset — 保持持久状态
         self._state.finished = False
+        tool_call_count = 0  # 本轮工具调用计数, 防止无限重试
 
         for _ in range(max_steps):
             if self._state.finished:
+                break
+
+            # 工具调用超限: 强制结束本轮, 不再调用模型
+            if tool_call_count >= self.max_tool_calls_per_turn:
+                logger.warning(
+                    f"[{self.name}] 工具调用达上限 "
+                    f"({tool_call_count}/{self.max_tool_calls_per_turn}), 强制结束"
+                )
                 break
 
             messages, tool_defs, recall_results = await self._build_messages(task)
@@ -464,6 +502,8 @@ class SimpleAgent(BaseAgent):
                     tool_name = tc.get("name", "")
                     tool_call_id = tc.get("id", "")
                     tool_args = tc.get("arguments", {})
+
+                    tool_call_count += 1
 
                     if isinstance(tool_args, str):
                         import json
